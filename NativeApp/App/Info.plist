@@ -10,17 +10,15 @@
 	<array>
 		<dict>
 			<key>CFBundleTypeName</key>
-			<string>TextFold Source Document</string>
+			<string>TextFold Document</string>
 			<key>CFBundleTypeRole</key>
 			<string>Viewer</string>
 			<key>LSHandlerRank</key>
 			<string>Alternate</string>
 			<key>LSItemContentTypes</key>
 			<array>
-				<string>public.json</string>
 				<string>public.html</string>
-				<string>public.plain-text</string>
-				<string>com.adobe.pdf</string>
+				<string>public.json</string>
 			</array>
 		</dict>
 	</array>
@@ -43,7 +41,7 @@
 			<string>app.textfold.native</string>
 			<key>CFBundleURLSchemes</key>
 			<array>
-				<string>textfold-native</string>
+				<string>textfold</string>
 			</array>
 		</dict>
 	</array>

@@ -12,7 +12,7 @@ flowchart LR
 
 ## Use the layout
 
-Add the local Swift package at `ios/DuoLayout` to the app target, then link its `TextFoldDuoLayout` library product. If the XcodeGen project root is `ios`, use `DuoLayout` as the local package path. Build with Xcode 27.2 to compile the Duo APIs. The package deploys to iOS 17, with the SwiftUI arrangement and reserved-region APIs enabled on iOS 27.1 and later.
+Add the local Swift package at `DuoLayout` to the app target, then link its `TextFoldDuoLayout` library product. Build with Xcode 27.2 to compile the Duo APIs. The package deploys to iOS 17, with the SwiftUI arrangement and reserved-region APIs enabled on iOS 27.1 and later.
 
 Put the layout in the existing document destination of the app's `NavigationStack`, below its library route. The app owns navigation and the package contributes a **Reader panels** item to the native toolbar. Pass the reader, evidence and notes views to the layout.
 
@@ -59,11 +59,11 @@ Apple guidance for this implementation includes [Designing for iPhone Duo](https
 Run the package tests and check the iOS compilation path from the repository root.
 
 ```sh
-swift test --package-path ios/DuoLayout
+swift test --package-path DuoLayout
 sdk=$(xcrun --sdk iphoneos --show-sdk-path)
 xcrun --sdk iphoneos swiftc -typecheck -warnings-as-errors \
   -target arm64-apple-ios17.0 -sdk "$sdk" -module-name TextFoldDuoLayout \
-  ios/DuoLayout/Sources/TextFoldDuoLayout/*.swift
+  DuoLayout/Sources/TextFoldDuoLayout/*.swift
 ```
 
 Run the following in the native app. Use the same long paper, citation with known PDF page, and unsaved note. Start at an interior passage at a chosen semantic zoom. Record the app commit and build, OS and device, pose, viewport, expected and observed pane, and a screenshot. For focus, touches and continuity, use a recording or an interaction trace. Repeat the hinge and keyboard rows on hardware when available.

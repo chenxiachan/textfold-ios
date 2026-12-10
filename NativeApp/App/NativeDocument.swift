@@ -1,6 +1,5 @@
 import Foundation
 import TextFoldAnnotations
-import TextFoldIntelligence
 import TextFoldNativeBlocks
 
 enum ReadingLevel: Int, Codable, CaseIterable, Identifiable {
@@ -8,12 +7,25 @@ enum ReadingLevel: Int, Codable, CaseIterable, Identifiable {
 
     var id: Int { rawValue }
     var label: String { String(describing: self).capitalized }
+
+    init?(name: String) {
+        switch name.lowercased() {
+        case "topic": self = .topic
+        case "takeaway": self = .takeaway
+        case "key": self = .key
+        case "brief": self = .brief
+        case "full": self = .full
+        default: return nil
+        }
+    }
 }
 
 struct NativeDocument: Decodable, Sendable {
     struct Metadata: Decodable, Sendable {
         let id: String
         let title: String
+        let name: String?
+        let titles: [String: String]?
         let lang: String?
         let langs: [String]?
         let authors: [String]?
@@ -24,11 +36,16 @@ struct NativeDocument: Decodable, Sendable {
 
         var url: URL? {
             [html_url, abs_url].compactMap { value -> URL? in
-                guard let value, let url = URL(string: value), url.host != nil,
-                      ["https", "http"].contains(url.scheme?.lowercased() ?? "") else { return nil }
-                return url
+                guard let value, PaperDataSanitizer.isWebAddress(value) else { return nil }
+                return URL(string: value.trimmingCharacters(in: .whitespacesAndNewlines))
             }.first
         }
+    }
+
+    struct Sentence: Identifiable, Equatable, Sendable {
+        let id: Int
+        let text: String
+        let protectedText: [String]
     }
 
     struct Token: Decodable, Sendable {
@@ -139,6 +156,7 @@ struct NativeDocument: Decodable, Sendable {
     let atoms: [String: Atom]
     let edges: [Relation]?
     let notes: [Annotation]?
+    let saved: String?
     let pdf: String?
     let app: Bool?
     let pdfmap: [String: PageLocation]?
@@ -216,21 +234,18 @@ struct NativeDocument: Decodable, Sendable {
         }
     }
 
-    var documentSources: [SourceUnit] {
-        unitOrder.compactMap { units[$0] }.map(source).filter { !$0.sentences.isEmpty }
-    }
-
-    func source(_ unit: Unit) -> SourceUnit {
-        let sentences = unit.ranges(in: unit.toks, from: unit.sents).enumerated().compactMap { index, range -> EvidenceSentence? in
+    func sentences(_ unit: Unit) -> [Sentence] {
+        let items = unit.ranges(in: unit.toks, from: unit.sents).enumerated().compactMap { index, range -> Sentence? in
             let phrase = text(unit.toks[range])
             guard !phrase.isEmpty else { return nil }
             let protected = unit.toks[range].filter { $0.x != nil || $0.a.flatMap { atoms[$0]?.kind } == "math" }.map(tokenText)
-            return EvidenceSentence(id: String(index), text: phrase, protectedText: protected)
+            return Sentence(id: index, text: phrase, protectedText: protected)
         }
-        let full = text(unit.toks)
-        return SourceUnit(id: unit.id, full: full, sentences: sentences.isEmpty && !full.isEmpty
-            ? [EvidenceSentence(id: "0", text: full)] : sentences,
-                          documentTitle: meta.title, sectionTitle: chunks.first { $0.id == unit.chunk }?.title)
+        if items.isEmpty {
+            let full = text(unit.toks)
+            if !full.isEmpty { return [Sentence(id: 0, text: full, protectedText: [])] }
+        }
+        return items
     }
 
     func anchor(_ unit: Unit, level: ReadingLevel, sentence: Int?, language: String, displayed: String) -> NoteAnchor {
@@ -257,10 +272,7 @@ struct NativeDocument: Decodable, Sendable {
                           quote: NoteQuote(exact: displayed), shown: shown)
     }
 
-    func search(
-        _ query: String, language: String,
-        override: (Unit, ReadingLevel, String) -> String? = { _, _, _ in nil }
-    ) -> [SearchHit] {
+    func search(_ query: String, language: String) -> [SearchHit] {
         let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !term.isEmpty else { return [] }
         let languages = language == sourceLanguage ? [language] : [language, sourceLanguage]
@@ -268,7 +280,7 @@ struct NativeDocument: Decodable, Sendable {
             guard let unit = units[id] else { return nil }
             for code in languages {
                 for level in ReadingLevel.allCases.reversed() {
-                    let value = override(unit, level, code) ?? text(tokens(unit, at: level, language: code))
+                    let value = text(tokens(unit, at: level, language: code))
                     if value.localizedStandardContains(term) {
                         return SearchHit(unit: unit, level: level, language: code, text: value)
                     }
@@ -290,14 +302,13 @@ struct NativeDocument: Decodable, Sendable {
 }
 
 enum NativeError: LocalizedError {
-    case invalidDocument, missingExample, missingDocument, desktopLanguage(String)
+    case invalidDocument, missingExample, missingDocument
 
     var errorDescription: String? {
         switch self {
-        case .invalidDocument: "Choose a full TextFold document export, or import the original source."
+        case .invalidDocument: "Choose a downloaded TextFold HTML file, a TextFold share link, or a JSON export."
         case .missingExample: "The bundled example is missing. Reinstall TextFold Native."
         case .missingDocument: "This document is unavailable. Import your saved copy again."
-        case .desktopLanguage(let language): "The desktop bundle does not contain the \(language) layer. Export Notes JSON to keep those annotations."
         }
     }
 }
@@ -307,10 +318,15 @@ struct NativeReaderLink: Equatable {
     let paper: String
     let note: String?
     let unit: String?
+    let section: String?
+    let level: ReadingLevel?
+    let language: String?
 
     init?(_ url: URL) {
         guard let parts = URLComponents(url: url, resolvingAgainstBaseURL: false),
-              parts.scheme == "textfold-native", parts.host == "open",
+              let scheme = parts.scheme?.lowercased(),
+              ["textfold", "textfold-native"].contains(scheme),
+              parts.host?.lowercased() == "open",
               parts.user == nil, parts.password == nil, parts.port == nil,
               ["", "/"].contains(parts.path) else { return nil }
         let fields = parts.queryItems ?? []
@@ -323,6 +339,9 @@ struct NativeReaderLink: Equatable {
         self.paper = paper
         note = value("n")
         unit = value("u")
+        section = value("s")
+        level = value("level").flatMap(ReadingLevel.init(name:))
+        language = value("lang")
     }
 }
 
@@ -433,12 +452,5 @@ extension Annotation {
         default: tone = .source
         }
         return TextFoldHighlight(tone: tone, shade: shade)
-    }
-
-    func generatedHighlight(in text: String, level: ReadingLevel, language: String, unitID: String) -> NSRange? {
-        guard passageHighlight != nil, anchor.lost == nil, anchor.equation == nil,
-              anchor.unit == unitID, anchor.language == language, anchor.level == level.rawValue else { return nil }
-        let quote = anchor.shown.map { NoteQuote(exact: $0.exact) } ?? anchor.quote
-        return quote.exactRange(in: text)
     }
 }
