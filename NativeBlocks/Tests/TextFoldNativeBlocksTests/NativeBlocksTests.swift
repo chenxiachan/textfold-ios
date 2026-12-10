@@ -1,7 +1,6 @@
 import CoreGraphics
 import Foundation
 import SwiftUI
-import TextFoldImport
 import XCTest
 @testable import TextFoldNativeBlocks
 
@@ -67,9 +66,8 @@ final class NativeBlocksTests: XCTestCase {
         XCTAssertEqual(chart.edges.map(\.target), ["B", "C"])
     }
 
-    func testSwiftMarkdownImportKeepsMathLinksCodeAndDiagramSource() throws {
-        let imported = try TextFoldImporter.importFile(fixture("native-rich", "md"), language: "ja")
-        let document = try TextFoldNativeDocument(data: imported.assembledJSON)
+    func testRichMarkdownFixtureKeepsMathLinksCodeAndDiagramSource() throws {
+        let document = try TextFoldNativeDocument(data: Data(contentsOf: fixture("native-rich", "json")))
         let rendered = contents(document)
         let runs = document.blocks.compactMap(\.unitID).flatMap { id in
             document.inline(tokens: document.units[id]?.toks ?? [], unit: id)
@@ -124,11 +122,8 @@ final class NativeBlocksTests: XCTestCase {
         })
     }
 
-    func testImportedHTMLPreservesSpansCaptionAnchorsAndRasterBytes() throws {
-        let bytes = try Data(contentsOf: fixture("capture", "html"))
-        let sourceURL = try XCTUnwrap(URL(string: "https://example.org/river/page.html"))
-        let imported = try TextFoldImporter.importData(bytes, fileName: "capture.html", sourceURL: sourceURL, language: "ar")
-        let document = try TextFoldNativeDocument(data: imported.assembledJSON)
+    func testRichHTMLFixturePreservesSpansCaptionAnchorsAndRasterBytes() throws {
+        let document = try TextFoldNativeDocument(data: Data(contentsOf: fixture("capture-ar", "json")))
         let rendered = contents(document)
         XCTAssertEqual(document.title, "معايرة النهر")
         XCTAssertEqual(document.language, "ar")
@@ -174,6 +169,7 @@ final class NativeBlocksTests: XCTestCase {
         XCTAssertEqual(inline.map(\.text).joined(), "Open report")
         XCTAssertTrue(inline.allSatisfy { $0.url == nil })
         XCTAssertNil(document.link("file:///etc/hosts"))
+        XCTAssertNil(document.link("mailto:reader@example.org"))
         XCTAssertNil(RasterPicture.embedded("data:image/svg+xml;base64,PHN2Zz4="))
 
         let unknown = #"\begin{aligned}x &= y\end{aligned}"#

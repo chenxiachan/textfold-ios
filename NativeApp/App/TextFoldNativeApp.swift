@@ -1,8 +1,5 @@
 import SwiftUI
 import TextFoldDuoLayout
-import TextFoldIntelligence
-import TextFoldSourcesImport
-import TextFoldZotero
 import UniformTypeIdentifiers
 
 @main
@@ -14,11 +11,10 @@ struct TextFoldNativeApp: App {
 
 struct NativeLibraryView: View {
     private enum Sheet: String, Identifiable {
-        case link, zotero, settings, trash
+        case link, settings, trash
         var id: String { rawValue }
     }
 
-    @AppStorage("modelSettings") private var modelData = Data()
     @AppStorage("readerAppearance") private var appearance = "system"
     @AppStorage("readerPanePreference") private var preference = DuoReaderPreference.adaptive.rawValue
     @SceneStorage("openedNativeDocument") private var lastOpened = ""
@@ -35,15 +31,7 @@ struct NativeLibraryView: View {
     @State private var newName = ""
     @State private var error: String?
 
-    private let keychain = ProviderKeychain(service: "app.textfold.native.models")
     private static let sharedLibrary = Result { try NativeLibrary.applicationSupport() }
-
-    private var settings: Binding<ModelSettings> {
-        Binding(get: { (try? JSONDecoder().decode(ModelSettings.self, from: modelData)) ?? ModelSettings() },
-                set: { value in
-                    if let data = try? JSONEncoder().encode(value) { modelData = data }
-                })
-    }
 
     var body: some View {
         NavigationStack(path: $path) {
@@ -86,7 +74,7 @@ struct NativeLibraryView: View {
             .searchable(text: $query, prompt: "Search library")
             .navigationDestination(for: NativeEntry.self) { entry in
                 if let library {
-                    NativeReaderHost(library: library, entry: entry, settings: settings.wrappedValue, keychain: keychain,
+                    NativeReaderHost(library: library, entry: entry,
                                      preference: DuoReaderPreference(rawValue: preference) ?? .adaptive,
                                      incomingLink: incomingLink?.paper == entry.documentID ? incomingLink : nil)
                 }
@@ -98,9 +86,8 @@ struct NativeLibraryView: View {
                 }
                 ToolbarItem(placement: .primaryAction) {
                     Menu {
-                        Button("Import files or transfer folder", systemImage: "folder") { importing = true }
-                        Button("Import link or identifier", systemImage: "link") { sheet = .link }
-                        Button("Import from Zotero", systemImage: "books.vertical") { sheet = .zotero }
+                        Button("Import HTML or JSON file", systemImage: "doc") { importing = true }
+                        Button("Import share link", systemImage: "link") { sheet = .link }
                     } label: {
                         Label("Import", systemImage: "plus")
                     }
@@ -114,7 +101,7 @@ struct NativeLibraryView: View {
             lastOpened = value.last?.id.uuidString ?? ""
             if value.isEmpty { incomingLink = nil }
         }
-        .fileImporter(isPresented: $importing, allowedContentTypes: [.data, .folder], allowsMultipleSelection: true) { result in
+        .fileImporter(isPresented: $importing, allowedContentTypes: [.html, .json, .data], allowsMultipleSelection: true) { result in
             Task { await importFiles(result) }
         }
         .onOpenURL { url in
@@ -122,8 +109,13 @@ struct NativeLibraryView: View {
                 if library == nil { await load() }
                 if url.isFileURL {
                     await importFiles(.success([url]))
-                } else if let link = NativeReaderLink(url) {
-                    await openLink(link)
+                } else if let action = TextFoldURL(url) {
+                    switch action {
+                    case .importShare(let shareURL):
+                        await importShareLink(shareURL.absoluteString)
+                    case .open(let readerLink):
+                        await openLink(readerLink)
+                    }
                 }
             }
         }
@@ -145,9 +137,6 @@ struct NativeLibraryView: View {
                             Text("Automatic").tag(DuoReaderPreference.adaptive.rawValue)
                             Text("Single panel").tag(DuoReaderPreference.singlePane.rawValue)
                         }
-                        NavigationLink("AI settings") {
-                            ModelSettingsView(settings: settings, keychain: keychain).navigationTitle("AI")
-                        }
                     }
                     .navigationTitle("Settings")
                     .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { self.sheet = nil } } }
@@ -155,34 +144,21 @@ struct NativeLibraryView: View {
             case .link:
                 NavigationStack {
                     Form {
-                        TextField("URL, DOI, arXiv ID, or PMID", text: $link)
-                            .textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL)
-                        Button("Import") {
-                            let input = link
-                            self.sheet = nil
-                            Task { await importLink(input) }
+                        Section {
+                            TextField("https://textfold-share.openshelf-pub.workers.dev/s/…", text: $link)
+                                .textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL)
+                            Button("Import") {
+                                let input = link
+                                self.sheet = nil
+                                Task { await importShareLink(input) }
+                            }
+                            .disabled(link.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        } footer: {
+                            Text("Paste a TextFold share link, or tap Add to my TextFold on a shared page.")
                         }
-                        .disabled(link.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     }
-                    .navigationTitle("Import link")
+                    .navigationTitle("Import share link")
                     .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Cancel") { self.sheet = nil } } }
-                }
-            case .zotero:
-                ZoteroBrowser { source in
-                    guard let library else { throw NativeError.missingDocument }
-                    let entry: NativeEntry
-                    switch source {
-                    case .file(let url, let fileName, _):
-                        guard let imported = try await library.importFile(url, fileName: fileName).first else {
-                            throw NativeError.invalidDocument
-                        }
-                        entry = imported
-                    case .link(let url, _):
-                        entry = try await fetch(url.absoluteString, into: library)
-                    }
-                    entries = try await library.entries()
-                    self.sheet = nil
-                    path = [entry]
                 }
             }
         }
@@ -266,39 +242,20 @@ struct NativeLibraryView: View {
         } catch { self.error = error.localizedDescription }
     }
 
-    @MainActor private func importLink(_ input: String) async {
+    @MainActor private func importShareLink(_ input: String) async {
         guard let library, !working else { return }
         working = true
         defer { working = false }
         do {
-            let entry = try await fetch(input, into: library)
+            let (html, canonical) = try await ShareLinkImporter().fetch(input)
+            let entry = try await library.importSharedHTML(html, shareLink: canonical)
             entries = try await library.entries()
             path = [entry]
             link = ""
             error = nil
-        } catch { self.error = error.localizedDescription }
-    }
-
-    private func fetch(_ input: String, into library: NativeLibrary) async throws -> NativeEntry {
-        let result = try await SourceImporter().fetch(input)
-        guard result.coverage == .pdfOnly else { return try await library.importFetched(result) }
-        guard let url = result.pdfURL else { throw SourceImportError.noFullText(result.inputURL) }
-        let session = URLSession(configuration: .ephemeral)
-        defer { session.invalidateAndCancel() }
-        let (stream, response) = try await session.bytes(for: URLRequest(url: url, timeoutInterval: 30))
-        defer { stream.task.cancel() }
-        guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode),
-              ["http", "https"].contains(http.url?.scheme?.lowercased() ?? "") else {
-            throw SourceImportError.invalidResponse(url)
+        } catch {
+            self.error = error.localizedDescription
         }
-        let limit = 64 * 1024 * 1024
-        guard response.expectedContentLength <= limit else { throw SourceImportError.responseTooLarge(url, limit: limit) }
-        var bytes = Data()
-        for try await byte in stream {
-            guard bytes.count < limit else { throw SourceImportError.responseTooLarge(url, limit: limit) }
-            bytes.append(byte)
-        }
-        return try await library.importFetched(result, originalPDF: bytes)
     }
 }
 

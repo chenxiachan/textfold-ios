@@ -7,15 +7,10 @@ settings:
     SWIFT_VERSION: "5.0"
     TARGETED_DEVICE_FAMILY: "1,2"
     MARKETING_VERSION: "0.1.0"
-    CURRENT_PROJECT_VERSION: "8"
+    CURRENT_PROJECT_VERSION: "13"
 packages:
-  TextFoldImport: { path: ../Import }
   TextFoldDuoLayout: { path: ../DuoLayout }
   TextFoldAnnotations: { path: ../Annotations }
-  TextFoldIntelligence: { path: ../Intelligence }
-  TextFoldTransfer: { path: ../Transfer }
-  TextFoldSourcesImport: { path: ../SourcesImport }
-  TextFoldZotero: { path: ../Zotero }
   TextFoldNativeBlocks: { path: ../NativeBlocks }
 targets:
   TextFoldNative:
@@ -23,13 +18,8 @@ targets:
     platform: iOS
     sources: [App, Resources]
     dependencies:
-      - package: TextFoldImport
       - package: TextFoldDuoLayout
       - package: TextFoldAnnotations
-      - package: TextFoldIntelligence
-      - package: TextFoldTransfer
-      - package: TextFoldSourcesImport
-      - package: TextFoldZotero
       - package: TextFoldNativeBlocks
     info:
       path: App/Info.plist
@@ -39,12 +29,12 @@ targets:
         CFBundleShortVersionString: "$(MARKETING_VERSION)"
         CFBundleURLTypes:
           - CFBundleURLName: app.textfold.native
-            CFBundleURLSchemes: [textfold-native]
+            CFBundleURLSchemes: [textfold]
         CFBundleDocumentTypes:
-          - CFBundleTypeName: TextFold Source Document
+          - CFBundleTypeName: TextFold Document
             CFBundleTypeRole: Viewer
             LSHandlerRank: Alternate
-            LSItemContentTypes: [public.json, public.html, public.plain-text, com.adobe.pdf]
+            LSItemContentTypes: [public.html, public.json]
         LSSupportsOpeningDocumentsInPlace: true
         UILaunchScreen: {}
         UIApplicationSupportsIndirectInputEvents: true

@@ -308,8 +308,10 @@ private struct NativePicture: View {
                     .foregroundStyle(.secondary)
                 if !label.isEmpty {
                     Text(verbatim: label)
-                } else if !source.isEmpty, !source.lowercased().hasPrefix("data:") {
-                    Text(verbatim: source)
+                } else if let url = URL(string: source.trimmingCharacters(in: .whitespacesAndNewlines)),
+                          let scheme = url.scheme?.lowercased(), ["http", "https"].contains(scheme),
+                          url.host != nil {
+                    Text(verbatim: url.absoluteString)
                 }
             }
         }
