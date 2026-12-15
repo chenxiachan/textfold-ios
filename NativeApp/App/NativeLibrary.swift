@@ -15,6 +15,7 @@ struct NativeEntry: Codable, Identifiable, Hashable, Sendable {
     let id: UUID
     let title: String
     let documentID: String
+    var originalDocumentID: String?
     let importedAt: Date
     let digest: String
     var savedID: String?
@@ -23,6 +24,10 @@ struct NativeEntry: Codable, Identifiable, Hashable, Sendable {
     var isExample: Bool?
 
     var displayTitle: String { name ?? title }
+
+    func matches(paperID: String) -> Bool {
+        documentID == paperID || originalDocumentID == paperID
+    }
 }
 
 struct OpenDocument: Sendable {
@@ -32,7 +37,10 @@ struct OpenDocument: Sendable {
     let directory: URL
     let original: URL?
     var state: NativeReadingState
-    var notes: NotesStore { NotesStore(documentDirectory: directory, paper: document.paper) }
+    var notes: NotesStore {
+        let accepted = Set([document.meta.id, document.meta.originalID, entry.originalDocumentID].compactMap { $0 })
+        return NotesStore(documentDirectory: directory, paper: document.paper, acceptedPaperIDs: accepted)
+    }
 }
 
 actor NativeLibrary {
@@ -92,12 +100,14 @@ actor NativeLibrary {
         switch URL(fileURLWithPath: name).pathExtension.lowercased() {
         case "json":
             let raw = try PortableTextFoldDocument.convert(bytes) ?? bytes
-            let cleaned = try PaperDataSanitizer.sanitize(raw)
-            return [try install(rich: cleaned.json, savedID: cleaned.savedID, senderName: cleaned.senderName)]
+            let cleaned = try PaperDataSanitizer.sanitize(raw, requireSaved: false)
+            return [try install(rich: cleaned.json, savedID: cleaned.savedID,
+                                originalDocumentID: cleaned.originalDocumentID, senderName: cleaned.senderName)]
         case "html", "htm", "xhtml":
             guard let embedded = NativeDocument.embeddedJSON(bytes) else { throw NativeError.invalidDocument }
-            let cleaned = try PaperDataSanitizer.sanitize(embedded)
-            return [try install(rich: cleaned.json, savedID: cleaned.savedID, senderName: cleaned.senderName)]
+            let cleaned = try PaperDataSanitizer.sanitize(embedded, requireSaved: true)
+            return [try install(rich: cleaned.json, savedID: cleaned.savedID,
+                                originalDocumentID: cleaned.originalDocumentID, senderName: cleaned.senderName)]
         default:
             throw NativeError.invalidDocument
         }
@@ -106,7 +116,8 @@ actor NativeLibrary {
     func importSharedHTML(_ html: Data, shareLink: URL? = nil) throws -> NativeEntry {
         guard let embedded = NativeDocument.embeddedJSON(html) else { throw NativeError.invalidDocument }
         let cleaned = try PaperDataSanitizer.sanitize(embedded, shareLink: shareLink, requireSaved: true)
-        return try install(rich: cleaned.json, savedID: cleaned.savedID, senderName: cleaned.senderName)
+        return try install(rich: cleaned.json, savedID: cleaned.savedID,
+                           originalDocumentID: cleaned.originalDocumentID, senderName: cleaned.senderName)
     }
 
     func open(_ id: UUID) throws -> OpenDocument {
@@ -152,20 +163,26 @@ actor NativeLibrary {
 
     private func install(
         rich: Data, example: Bool = false, original: (String, URL)? = nil,
-        savedID: String? = nil, senderName: String? = nil
+        savedID: String? = nil, originalDocumentID: String? = nil, senderName: String? = nil
     ) throws -> NativeEntry {
         let document = try NativeDocument(bytes: rich)
         let digest = SHA256.hash(data: rich).map { String(format: "%02x", $0) }.joined()
-        let active = try entries()
-        if let savedID, let existing = active.first(where: { entry in
-            entry.savedID == savedID || entry.documentID == "shared-\(savedID)"
-        }) {
+        func findExisting(in list: [NativeEntry]) -> NativeEntry? {
+            if let savedID, let match = list.first(where: { entry in
+                entry.savedID == savedID || entry.documentID == "shared-\(savedID)"
+            }) {
+                return match
+            }
+            return list.first(where: { entry in
+                entry.digest == digest && (!example || entry.isExample == true)
+            })
+        }
+        if let existing = findExisting(in: try entries(inTrash: false)) {
             return existing
         }
-        if let existing = active.first(where: { entry in
-            entry.digest == digest && (!example || entry.isExample == true)
-        }) {
-            return existing
+        if !example, let trashed = findExisting(in: try entries(inTrash: true)) {
+            try setTrashed(trashed.id, false)
+            return trashed
         }
 
         let originalName = original.map { URL(fileURLWithPath: $0.0).lastPathComponent }
@@ -173,6 +190,7 @@ actor NativeLibrary {
             id: UUID(),
             title: document.meta.title,
             documentID: document.meta.id,
+            originalDocumentID: originalDocumentID ?? document.meta.originalID,
             importedAt: .now,
             digest: digest,
             savedID: savedID,
@@ -209,10 +227,20 @@ actor NativeLibrary {
     }
 
     private func coordinatedRead(_ url: URL) throws -> Data {
+        let limit = ShareLinkImporter.maxFileBytes
         var failure: NSError?
         var data: Result<Data, Error>?
         NSFileCoordinator().coordinate(readingItemAt: url, options: [], error: &failure) { coordinated in
-            data = Result { try Data(contentsOf: coordinated) }
+            data = Result {
+                if let size = try? coordinated.resourceValues(forKeys: [.fileSizeKey]).fileSize, size > limit {
+                    throw ShareLinkError.tooBig
+                }
+                let handle = try FileHandle(forReadingFrom: coordinated)
+                defer { try? handle.close() }
+                let bytes = try handle.read(upToCount: limit + 1) ?? Data()
+                if bytes.count > limit { throw ShareLinkError.tooBig }
+                return bytes
+            }
         }
         if let failure { throw failure }
         guard let data else { throw NativeError.missingDocument }

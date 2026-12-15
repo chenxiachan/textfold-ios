@@ -179,6 +179,31 @@ final class NativeBlocksTests: XCTestCase {
         XCTAssertNil(Flowchart("flowchart TB\nsubgraph S\nA --> B\nend"))
     }
 
+    func testHTMLSanitizerMatchesLaTeXMLSafeRulesAndPreservesCleanMarkup() {
+        let cleanSVG = #"<svg viewBox="0 0 10 10"><foreignObject width="10" height="10"><img src="data:image/png;base64,iVBORw0KGgo="></foreignObject><rect style="fill: url(#grad); width: 10px"></rect></svg>"#
+        XCTAssertEqual(TextFoldHTMLSanitizer.sanitize(cleanSVG), cleanSVG)
+
+        let cleanMath = #"<math xmlns="http://www.w3.org/1998/Math/MathML"><mrow><mi>v</mi></mrow></math>"#
+        XCTAssertEqual(TextFoldHTMLSanitizer.sanitize(cleanMath), cleanMath)
+
+        let plain = "x < y and y > z"
+        XCTAssertEqual(TextFoldHTMLSanitizer.sanitize(plain), plain)
+
+        let dangerous = #"<p onclick="alert(1)" style="color: red; background: u\72l(https://evil.example/a); width: ex/*c*/pression(1)">Hi</p><script>evil()</script><iframe src="https://evil.example"></iframe><a href="java&#x09;script:alert(1)">Link</a><a href="data:text/html,<script>1</script>">BadData</a><a href="data:text/plain;base64,SGk=">GoodData</a><svg><animate attributeName="xlink:href" to="javascript:alert(1)"/></svg>"#
+        let cleaned = TextFoldHTMLSanitizer.sanitize(dangerous)
+        XCTAssertFalse(cleaned.contains("<script"))
+        XCTAssertFalse(cleaned.contains("<iframe"))
+        XCTAssertFalse(cleaned.contains("onclick"))
+        XCTAssertFalse(cleaned.contains("javascript:"))
+        XCTAssertFalse(cleaned.contains("evil.example"))
+        XCTAssertFalse(cleaned.contains("expression("))
+        XCTAssertFalse(cleaned.contains("data:text/html"))
+        XCTAssertFalse(cleaned.contains("<animate"))
+        XCTAssertTrue(cleaned.contains("color: red"))
+        XCTAssertTrue(cleaned.contains("data:text/plain;base64,SGk="))
+        XCTAssertTrue(cleaned.contains("Hi"))
+    }
+
     func testMathMLFractionWithScriptsUsesNativeGeometry() throws {
         let math = try XCTUnwrap(Markup.parse("""
             <math><semantics><mfrac><msubsup><mi>x</mi><mi>i</mi><mn>2</mn></msubsup>

@@ -243,6 +243,31 @@ final class AnnotationsTests: XCTestCase {
         XCTAssertNil(document.notes[2].anchor.lost)
     }
 
+    func testNotesStoreAcceptsOriginalPaperIDAliasForSharedImports() async throws {
+        let dir = try temporaryDirectory()
+        let store = NotesStore(
+            documentDirectory: dir,
+            paper: NotePaper(id: "shared-a1b2c3d4e5f6", title: "River"),
+            acceptedPaperIDs: ["2512.23916"]
+        )
+        let desktopNotes = Data("""
+        {"format":"textfold/notes","version":1,"paper":{"id":"2512.23916","title":"River"},"notes":[{"id":"n-orig","kind":"note","text":"Original note.","anchor":{"unit":"p-1","lang":"en","level":4,"quote":{"exact":"flow"}}}]}
+        """.utf8)
+        let imported = try await store.importJSON(desktopNotes)
+        XCTAssertEqual(imported.paper.id, "shared-a1b2c3d4e5f6")
+        XCTAssertEqual(imported.notes.map(\.id), ["n-orig"])
+
+        let unrelated = Data("""
+        {"format":"textfold/notes","version":1,"paper":{"id":"2512.99999","title":"Other"},"notes":[]}
+        """.utf8)
+        do {
+            _ = try await store.importJSON(unrelated)
+            XCTFail("Unrelated paper ID should be rejected")
+        } catch let error as NotesError {
+            XCTAssertEqual(error, .wrongPaper)
+        }
+    }
+
     private func tokens(_ words: [String]) -> [AnchorToken] { words.map { AnchorToken($0, spaceAfter: true) } }
 
     private func unit(_ id: String, section: String = "sec-a", _ words: [String]) -> AnchorUnit {

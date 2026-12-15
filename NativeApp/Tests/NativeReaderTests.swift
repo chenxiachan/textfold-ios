@@ -97,7 +97,12 @@ final class NativeReaderTests: XCTestCase {
         payload["saved"] = "a1b2c3d4e5f6"
         payload["atoms"] = [
             "img-ok": ["kind": "image", "src": "data:image/png;base64,iVBORw0KGgo=", "href": "https://example.org/ok"],
-            "img-bad": ["kind": "image", "src": "data:text/html;base64,PHNjcmlwdD4=", "href": "javascript:void(0)"]
+            "img-bad": [
+                "kind": "image",
+                "src": "data:text/html;base64,PHNjcmlwdD4=",
+                "href": "javascript:void(0)",
+                "html": #"<span onclick="alert(1)">ok</span><script>evil()</script>"#
+            ]
         ]
         let fakePDF = Data("%PDF-1.4\n%test\n".utf8)
         payload["pdf"] = fakePDF.base64EncodedString()
@@ -113,11 +118,16 @@ final class NativeReaderTests: XCTestCase {
         let shareLink = try XCTUnwrap(URL(string: "\(ShareLinkImporter.defaultServer)/s/AbCd1234EfGh5678"))
         let first = try await library.importSharedHTML(html, shareLink: shareLink)
         XCTAssertEqual(first.documentID, "shared-a1b2c3d4e5f6")
+        XCTAssertEqual(first.originalDocumentID, "md-reading-the-river-362dc972")
+        XCTAssertTrue(first.matches(paperID: "shared-a1b2c3d4e5f6"))
+        XCTAssertTrue(first.matches(paperID: "md-reading-the-river-362dc972"))
+        XCTAssertFalse(first.matches(paperID: "2512.23916"))
         XCTAssertEqual(first.savedID, "a1b2c3d4e5f6")
         XCTAssertEqual(first.displayTitle, "River Study")
 
         let opened = try await library.open(first.id)
         XCTAssertEqual(opened.document.meta.id, "shared-a1b2c3d4e5f6")
+        XCTAssertEqual(opened.document.meta.originalID, "md-reading-the-river-362dc972")
         XCTAssertEqual(opened.document.meta.html_url, "")
         XCTAssertEqual(opened.document.meta.abs_url, "https://arxiv.org/abs/2512.23916")
         XCTAssertEqual(opened.document.meta.url?.absoluteString, "https://arxiv.org/abs/2512.23916")
@@ -131,13 +141,38 @@ final class NativeReaderTests: XCTestCase {
         XCTAssertEqual(atoms["img-ok"]?["href"] as? String, "https://example.org/ok")
         XCTAssertEqual(atoms["img-bad"]?["src"] as? String, "")
         XCTAssertEqual(atoms["img-bad"]?["href"] as? String, "")
+        let badHTML = try XCTUnwrap(atoms["img-bad"]?["html"] as? String)
+        XCTAssertFalse(badHTML.contains("<script"))
+        XCTAssertFalse(badHTML.contains("onclick"))
+        XCTAssertTrue(badHTML.contains("<span>ok</span>"))
 
-        // Add a local note, then import the same saved paper via downloaded HTML file: must reuse the same entry.
+        // Importing desktop notes JSON addressed to the original paper ID succeeds; an unrelated paper still fails.
+        let desktopNotes = Data("""
+        {"format":"textfold/notes","version":1,"paper":{"id":"md-reading-the-river-362dc972","title":"Reading the River"},"notes":[{"id":"n-desktop1","kind":"note","text":"From desktop.","anchor":{"unit":"p-dec59901","lang":"en","level":4,"quote":{"exact":"River"}}}]}
+        """.utf8)
+        _ = try await opened.notes.importJSON(desktopNotes)
+        let mergedNotes = try await opened.notes.load().notes
+        XCTAssertTrue(mergedNotes.contains(where: { $0.id == "n-desktop1" && $0.text == "From desktop." }))
+
+        let wrongNotes = Data("""
+        {"format":"textfold/notes","version":1,"paper":{"id":"2512.99999","title":"Other"},"notes":[]}
+        """.utf8)
+        do {
+            _ = try await opened.notes.importJSON(wrongNotes)
+            XCTFail("Notes from another paper should be rejected")
+        } catch let error as NotesError {
+            XCTAssertEqual(error, .wrongPaper)
+        }
+
+        // Add a local note, move the entry to Trash, then re-import via downloaded HTML: must restore the same entry and keep notes.
         let unitID = try XCTUnwrap(opened.document.unitOrder.first)
         let unit = try XCTUnwrap(opened.document.units[unitID])
         let anchor = opened.document.anchor(unit, level: .full, sentence: 0, language: "en", displayed: "")
         let note = Annotation(kind: .note, anchor: anchor, text: "Keep this note.")
         _ = try await opened.notes.put(note)
+        try await library.setTrashed(first.id, true)
+        let activeBeforeRestore = try await library.entries()
+        XCTAssertTrue(activeBeforeRestore.isEmpty)
 
         let downloadedFile = root.appendingPathComponent("river.html")
         try html.write(to: downloadedFile)
@@ -145,9 +180,65 @@ final class NativeReaderTests: XCTestCase {
         XCTAssertEqual(reimported.first?.id, first.id)
         let allEntries = try await library.entries()
         XCTAssertEqual(allEntries.count, 1)
+        let trashedEntries = try await library.entries(inTrash: true)
+        XCTAssertTrue(trashedEntries.isEmpty)
         let reopened = try await library.open(first.id)
         let reloadedNotes = try await reopened.notes.load().notes
         XCTAssertTrue(reloadedNotes.contains(where: { $0.text == "Keep this note." }))
+    }
+
+    func testEmbeddedJSONExtractionIsLinearAndValidatesHTMLSavedAndJSONIDsAndFileSizeAndPDFLinks() async throws {
+        // Adversarial input that used to trigger regex backtracking in payloadPattern.
+        let adversarial = Data(("<script" + String(repeating: " ", count: 200_000) + ">").utf8)
+        let start = ContinuousClock.now
+        XCTAssertNil(NativeDocument.embeddedJSON(adversarial))
+        XCTAssertLessThan(start.duration(to: .now), .seconds(1))
+
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let library = try NativeLibrary(root: root.appendingPathComponent("lib"))
+
+        // HTML without a valid `saved` ID must be rejected.
+        let htmlNoSaved = root.appendingPathComponent("nosaved.html")
+        let bytes = try richFixture()
+        let content = String(decoding: bytes, as: UTF8.self).replacingOccurrences(of: "</", with: #"<\/"#)
+        try Data(#"<html><script type="application/json" id="paper-data">\#(content)</script></html>"#.utf8).write(to: htmlNoSaved)
+        do {
+            _ = try await library.importFile(htmlNoSaved)
+            XCTFail("HTML without saved ID should be rejected")
+        } catch {}
+
+        // JSON without `saved` must have a valid TextFold document ID.
+        var badJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: bytes) as? [String: Any])
+        var badMeta = try XCTUnwrap(badJSON["meta"] as? [String: Any])
+        badMeta["id"] = "../evil-id"
+        badJSON["meta"] = badMeta
+        let badJSONURL = root.appendingPathComponent("badid.json")
+        try JSONSerialization.data(withJSONObject: badJSON).write(to: badJSONURL)
+        do {
+            _ = try await library.importFile(badJSONURL)
+            XCTFail("JSON with invalid meta.id should be rejected")
+        } catch {}
+
+        // Files larger than 25 MiB are rejected.
+        let huge = root.appendingPathComponent("huge.json")
+        FileManager.default.createFile(atPath: huge.path, contents: nil)
+        let handle = try FileHandle(forWritingTo: huge)
+        try handle.truncate(atOffset: UInt64(ShareLinkImporter.maxFileBytes + 1))
+        try handle.close()
+        do {
+            _ = try await library.importFile(huge)
+            XCTFail("Oversized file import should fail")
+        } catch let error as ShareLinkError {
+            XCTAssertEqual(error, .tooBig)
+        }
+
+        // PDFView link filter allows only http(s) URLs.
+        XCTAssertNotNil(OriginalDocumentView.allowedPDFLink(try XCTUnwrap(URL(string: "https://arxiv.org/abs/2512.23916"))))
+        XCTAssertNotNil(OriginalDocumentView.allowedPDFLink(try XCTUnwrap(URL(string: "http://example.org/doc"))))
+        XCTAssertNil(OriginalDocumentView.allowedPDFLink(try XCTUnwrap(URL(string: "file:///etc/passwd"))))
+        XCTAssertNil(OriginalDocumentView.allowedPDFLink(try XCTUnwrap(URL(string: "javascript:alert(1)"))))
+        XCTAssertNil(OriginalDocumentView.allowedPDFLink(try XCTUnwrap(URL(string: "tel:+15551234567"))))
     }
 
     func testMotionTextRetainsPlainAndFormattedDecisionsUntilInvalidated() {
@@ -348,7 +439,9 @@ final class NativeReaderTests: XCTestCase {
         let workspace = root.appending(path: "library")
         let library = try NativeLibrary(root: workspace)
         let html = root.appendingPathComponent("saved.html")
-        let bytes = try richFixture()
+        var payload = try XCTUnwrap(JSONSerialization.jsonObject(with: richFixture()) as? [String: Any])
+        payload["saved"] = "0123456789ab"
+        let bytes = try JSONSerialization.data(withJSONObject: payload)
         let content = String(decoding: bytes, as: UTF8.self).replacingOccurrences(of: "<", with: #"\u003c"#)
         let sample = """
         <html><script>throw new Error("this code is never evaluated");</script>

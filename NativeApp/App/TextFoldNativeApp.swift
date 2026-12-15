@@ -76,7 +76,7 @@ struct NativeLibraryView: View {
                 if let library {
                     NativeReaderHost(library: library, entry: entry,
                                      preference: DuoReaderPreference(rawValue: preference) ?? .adaptive,
-                                     incomingLink: incomingLink?.paper == entry.documentID ? incomingLink : nil)
+                                     incomingLink: incomingLink.flatMap { entry.matches(paperID: $0.paper) ? $0 : nil })
                 }
             }
             .toolbar {
@@ -180,7 +180,7 @@ struct NativeLibraryView: View {
 
     @MainActor private func openLink(_ link: NativeReaderLink) async {
         guard let library else { return }
-        let matching = entries.filter { $0.documentID == link.paper }
+        let matching = entries.filter { $0.matches(paperID: link.paper) }
         var entry = matching.first
         if let note = link.note {
             entry = nil

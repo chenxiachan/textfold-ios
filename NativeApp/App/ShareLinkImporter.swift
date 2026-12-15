@@ -1,4 +1,5 @@
 import Foundation
+import TextFoldNativeBlocks
 import zlib
 
 enum ShareLinkError: LocalizedError, Equatable {
@@ -188,14 +189,19 @@ enum PaperDataSanitizer {
     struct Result {
         let json: Data
         let savedID: String?
+        let originalDocumentID: String?
         let senderName: String?
     }
 
-    // Matches textfold/received.py ADDRESS, WEB, PICTURE, and saved ID checks.
+    // Matches textfold/received.py ADDRESS, WEB, PICTURE, saved ID, and textfold/store.py valid_id checks.
     static let addressKeys: Set<String> = [
         "abs_url", "html_url", "pdf_url", "url", "license", "href", "src", "link", "open", "pdfOpen"
     ]
     private static let savedPattern = try! NSRegularExpression(pattern: #"^[0-9a-f]{12}$"#)
+    private static let arxivIDPattern = try! NSRegularExpression(pattern: #"^\d{4}\.\d{4,5}$"#)
+    private static let importedIDPattern = try! NSRegularExpression(
+        pattern: #"^(?:md-[a-z0-9]+(?:-[a-z0-9]+)*|pmc\d{4,9}|ppr\d{4,9}|(?:biorxiv|medrxiv)-[0-9.]{3,40}|wiki-[a-z][a-z-]{1,15}-\d{1,10}|gh-[a-z0-9-]{1,39}--[a-z0-9._-]{1,100}|(?:pdf|doc)-[0-9a-f]{16}|web-[a-z0-9-]{1,40}-[0-9a-f]{12}|shared-[0-9a-f]{12})$"#
+    )
     private static let webPattern = try! NSRegularExpression(pattern: #"^https?://\S+$"#, options: .caseInsensitive)
     private static let picturePattern = try! NSRegularExpression(
         pattern: #"^data:image/(?:png|jpe?g|gif|webp|svg\+xml)[;,]"#,
@@ -204,6 +210,13 @@ enum PaperDataSanitizer {
 
     static func isValidSavedID(_ value: String) -> Bool {
         savedPattern.firstMatch(in: value, range: NSRange(value.startIndex..., in: value)) != nil
+    }
+
+    static func isValidDocumentID(_ value: String) -> Bool {
+        guard !value.isEmpty else { return false }
+        let range = NSRange(value.startIndex..., in: value)
+        if arxivIDPattern.firstMatch(in: value, range: range) != nil { return true }
+        return value.count <= 80 && importedIDPattern.firstMatch(in: value, range: range) != nil
     }
 
     static func isWebAddress(_ value: String) -> Bool {
@@ -244,6 +257,7 @@ enum PaperDataSanitizer {
         } else if requireSaved {
             throw NativeError.invalidDocument
         } else {
+            guard isValidDocumentID(rawID) else { throw NativeError.invalidDocument }
             savedID = nil
         }
 
@@ -273,26 +287,38 @@ enum PaperDataSanitizer {
 
         var cleanMeta = cleaned["meta"] as? [String: Any] ?? [:]
         let senderName = (cleanMeta["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        var originalDocumentID: String?
         if let savedID {
             let sharedID = "shared-\(savedID)"
             let previousShared = cleanMeta["shared"] as? [String: Any]
             let originalID: String
-            if rawID.hasPrefix("shared-"), let previous = previousShared?["id"] as? String, !previous.isEmpty {
+            if rawID.hasPrefix("shared-"),
+               let previous = previousShared?["id"] as? String,
+               isValidDocumentID(previous) {
                 originalID = previous
             } else {
                 originalID = rawID
             }
+            if originalID != sharedID { originalDocumentID = originalID }
             cleanMeta["id"] = sharedID
             var sharedInfo: [String: Any] = ["id": originalID]
             if let shareLink, isWebAddress(shareLink.absoluteString) {
                 sharedInfo["link"] = shareLink.absoluteString
             }
             cleanMeta["shared"] = sharedInfo
+        } else if let previous = (cleanMeta["shared"] as? [String: Any])?["id"] as? String,
+                  !previous.isEmpty, previous != rawID {
+            originalDocumentID = previous
         }
         cleaned["meta"] = cleanMeta
 
         let encoded = try JSONSerialization.data(withJSONObject: cleaned, options: [.sortedKeys])
-        return Result(json: encoded, savedID: savedID, senderName: senderName?.isEmpty == false ? senderName : nil)
+        return Result(
+            json: encoded,
+            savedID: savedID,
+            originalDocumentID: originalDocumentID,
+            senderName: senderName?.isEmpty == false ? senderName : nil
+        )
     }
 
     private static func sanitizeValue(_ value: Any, key: String) -> Any {
@@ -312,7 +338,7 @@ enum PaperDataSanitizer {
                 let allowed = isWebAddress(text) || (key == "src" && isPictureDataURI(text))
                 return allowed ? text.trimmingCharacters(in: .whitespacesAndNewlines) : ""
             }
-            return text
+            return TextFoldHTMLSanitizer.sanitize(text)
         }
         return value
     }

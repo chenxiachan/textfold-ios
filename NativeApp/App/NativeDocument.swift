@@ -22,6 +22,11 @@ enum ReadingLevel: Int, Codable, CaseIterable, Identifiable {
 
 struct NativeDocument: Decodable, Sendable {
     struct Metadata: Decodable, Sendable {
+        struct Shared: Decodable, Sendable {
+            let id: String?
+            let link: String?
+        }
+
         let id: String
         let title: String
         let name: String?
@@ -33,6 +38,11 @@ struct NativeDocument: Decodable, Sendable {
         let html_url: String?
         let abs_url: String?
         let native_coverage: String?
+        let shared: Shared?
+
+        var originalID: String? {
+            shared?.id.flatMap { $0.isEmpty ? nil : $0 }
+        }
 
         var url: URL? {
             [html_url, abs_url].compactMap { value -> URL? in
@@ -290,14 +300,16 @@ struct NativeDocument: Decodable, Sendable {
         }
     }
 
-    static let payloadPattern = #"<script\b(?=[^>]*\s+id\s*=\s*["']paper-data["'])(?=[^>]*\s+type\s*=\s*["']application/json["'])[^>]*>([\s\S]*?)</script\s*>"#
+    static let payloadOpenTag = #"<script type="application/json" id="paper-data">"#
+    static let payloadCloseTag = "</script>"
 
     static func embeddedJSON(_ html: Data) -> Data? {
         guard let text = String(data: html, encoding: .utf8),
-              let expression = try? NSRegularExpression(pattern: payloadPattern, options: .caseInsensitive),
-              let match = expression.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
-              let range = Range(match.range(at: 1), in: text) else { return nil }
-        return Data(text[range].utf8)
+              let open = text.range(of: payloadOpenTag),
+              let close = text.range(of: payloadCloseTag, range: open.upperBound..<text.endIndex) else {
+            return nil
+        }
+        return Data(text[open.upperBound..<close.lowerBound].utf8)
     }
 }
 
