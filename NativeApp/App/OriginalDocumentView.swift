@@ -6,6 +6,10 @@ struct OriginalDocumentView: View {
     let url: URL
     let location: NativeDocument.PageLocation?
 
+    nonisolated static func allowedPDFLink(_ url: URL) -> URL? {
+        PaperDataSanitizer.isWebAddress(url.absoluteString) ? url : nil
+    }
+
     @State private var preview: Preview?
     @State private var failure: String?
 
@@ -56,6 +60,7 @@ private struct OriginalPDF: UIViewRepresentable {
         let pdf = PDFView()
         pdf.autoScales = true
         pdf.displayMode = .singlePageContinuous
+        pdf.delegate = context.coordinator
         return pdf
     }
 
@@ -84,8 +89,13 @@ private struct OriginalPDF: UIViewRepresentable {
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
-    class Coordinator {
+    class Coordinator: NSObject, PDFViewDelegate {
         var location: NativeDocument.PageLocation?
         var marks: [PDFAnnotation] = []
+
+        func pdfViewWillClick(onLink sender: PDFView, with url: URL) {
+            guard OriginalDocumentView.allowedPDFLink(url) != nil else { return }
+            UIApplication.shared.open(url)
+        }
     }
 }

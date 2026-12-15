@@ -5,10 +5,12 @@ public actor NotesStore {
     private static let fileLock = NSLock()
     public nonisolated let fileURL: URL
     public nonisolated let paper: NotePaper
+    public nonisolated let acceptedPaperIDs: Set<String>
 
-    public init(documentDirectory: URL, paper: NotePaper) {
+    public init(documentDirectory: URL, paper: NotePaper, acceptedPaperIDs: Set<String> = []) {
         fileURL = documentDirectory.appendingPathComponent("notes.json")
         self.paper = paper
+        self.acceptedPaperIDs = acceptedPaperIDs.union([paper.id]).filter { !$0.isEmpty }
     }
 
     public func load() throws -> NotesDocument {
@@ -110,7 +112,7 @@ public actor NotesStore {
 
     private nonisolated func checkPaper(_ document: NotesDocument) throws {
         guard !paper.id.isEmpty else { throw NotesError.missingPaper }
-        guard document.paper.id == paper.id else { throw NotesError.wrongPaper }
+        guard acceptedPaperIDs.contains(document.paper.id) else { throw NotesError.wrongPaper }
     }
 
     private nonisolated func read() throws -> NotesDocument {

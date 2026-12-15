@@ -199,7 +199,7 @@ public struct TextFoldNativeDocument: Decodable, Sendable {
                let anchor = resolve(edge.t) { return Self.anchorURL(anchor) }
             if href.hasPrefix("#") { return nil }
         }
-        guard let resolved, Self.isWeb(resolved) || resolved.scheme?.lowercased() == "mailto" else { return nil }
+        guard let resolved, Self.isWeb(resolved) else { return nil }
         return resolved
     }
 

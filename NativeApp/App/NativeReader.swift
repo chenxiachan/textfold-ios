@@ -1,15 +1,12 @@
 import SwiftUI
 import TextFoldAnnotations
 import TextFoldDuoLayout
-import TextFoldIntelligence
 import TextFoldNativeBlocks
 import UniformTypeIdentifiers
 
 struct NativeReaderHost: View {
     let library: NativeLibrary
     let entry: NativeEntry
-    let settings: ModelSettings
-    let keychain: ProviderKeychain
     let preference: DuoReaderPreference
     let incomingLink: NativeReaderLink?
 
@@ -19,8 +16,7 @@ struct NativeReaderHost: View {
     var body: some View {
         Group {
             if let opened {
-                NativeReader(library: library, opened: opened, settings: settings, keychain: keychain, preference: preference,
-                             incomingLink: incomingLink)
+                NativeReader(library: library, opened: opened, preference: preference, incomingLink: incomingLink)
                     .id(entry.id)
             } else if let error {
                 ContentUnavailableView("Can’t open document", systemImage: "exclamationmark.triangle", description: Text(error))
@@ -37,18 +33,16 @@ struct NativeReaderHost: View {
 
 struct NativeReader: View {
     private enum Sheet: String, Identifiable {
-        case outline, search, intelligence, appearance
+        case outline, search, appearance
         var id: String { rawValue }
     }
 
     private enum Export: String {
-        case rich, notes, obsidian, original, desktop
+        case rich, notes, obsidian, original
     }
 
     let library: NativeLibrary
     let opened: OpenDocument
-    let settings: ModelSettings
-    let keychain: ProviderKeychain
     let preference: DuoReaderPreference
     let incomingLink: NativeReaderLink?
     private let unplacedUnitIDs: [String]
@@ -63,14 +57,11 @@ struct NativeReader: View {
     @State private var annotationsByAnchor: [String: [Annotation]] = [:]
     @State private var activeNoteID: String?
     @State private var editingNote: Annotation?
+    @State private var viewingAsk: Annotation?
     @State private var saveTask: Task<Void, Never>?
     @State private var noteDraft: NoteAnchor?
-    @State private var focusedAsk: Annotation?
     @State private var refreshNotes = 0
     @State private var importingNotes = false
-    @State private var shownAskHistory: [TextFoldAnnotations.AskTurn] = []
-    @State private var wholeDocument = false
-    @State private var engine: IntelligenceEngine?
     @State private var error: String?
     @State private var exporting = false
     @State private var exported: NativeExportFile?
@@ -96,12 +87,9 @@ struct NativeReader: View {
 
     private var passageTextSize: CGFloat { baseSize * reading.scale }
 
-    init(library: NativeLibrary, opened: OpenDocument, settings: ModelSettings, keychain: ProviderKeychain,
-         preference: DuoReaderPreference, incomingLink: NativeReaderLink?) {
+    init(library: NativeLibrary, opened: OpenDocument, preference: DuoReaderPreference, incomingLink: NativeReaderLink?) {
         self.library = library
         self.opened = opened
-        self.settings = settings
-        self.keychain = keychain
         self.preference = preference
         self.incomingLink = incomingLink
         let rendered = Set(opened.richBlocks.blocks.compactMap(\.unitID))
@@ -125,9 +113,11 @@ struct NativeReader: View {
     private var document: NativeDocument { opened.document }
     private var unit: NativeDocument.Unit? { reading.unitID.flatMap { document.units[$0] } }
     private var language: String { reading.language ?? document.sourceLanguage }
-    private var sources: [SourceUnit] { unit.map { [document.source($0)].filter { !$0.sentences.isEmpty } } ?? [] }
     private var languages: [String] {
-        Set(translatedUnits.keys).union(reading.translations.keys).subtracting([document.sourceLanguage]).sorted()
+        Set(translatedUnits.keys).subtracting([document.sourceLanguage]).sorted()
+    }
+    private var displayedTitle: String {
+        opened.entry.name ?? document.meta.titles?[language] ?? opened.entry.title
     }
 
     var body: some View {
@@ -141,7 +131,7 @@ struct NativeReader: View {
             AnnotationsList(store: opened.notes, newAnchor: currentAnchor, onOpen: openNote)
                 .id(refreshNotes)
         }
-        .navigationTitle(opened.entry.displayTitle)
+        .navigationTitle(displayedTitle)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
@@ -171,6 +161,29 @@ struct NativeReader: View {
                 AnnotationEditor(store: opened.notes, editing: note) { _ in refreshNotes += 1 }
             }
         }
+        .sheet(item: $viewingAsk) { note in
+            NavigationStack {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 14) {
+                        if !note.anchor.quote.exact.isEmpty {
+                            Text(note.anchor.quote.exact)
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                        }
+                        ForEach(note.turns.indices, id: \.self) { index in
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text(note.turns[index].question).font(.headline)
+                                Text(note.turns[index].answer)
+                            }
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding()
+                }
+                .navigationTitle("Saved conversation")
+                .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Done") { viewingAsk = nil } } }
+            }
+        }
         .fileExporter(isPresented: $exporting, document: exported, contentType: exported?.type ?? .data,
                       defaultFilename: exported?.name) { result in
             if case .failure(let error) = result { self.error = error.localizedDescription }
@@ -182,9 +195,7 @@ struct NativeReader: View {
             Task { await importNotes(result) }
         }
         .onChange(of: reading) { previous, value in
-            if previous.language != value.language || previous.folds != value.folds || previous.translations != value.translations {
-                motionText.clear()
-            }
+            if previous.language != value.language { motionText.clear() }
             save(value)
         }
         .onDisappear { stopMotion() }
@@ -197,7 +208,7 @@ struct NativeReader: View {
 
     private var topics: NativeTopics {
         NativeTopics(document: document, anchors: opened.richBlocks.blocks.compactMap(\.anchor)) { unit in
-            generatedText(unit, at: .topic) ?? document.text(document.tokens(unit, at: .topic, language: language))
+            document.text(document.tokens(unit, at: .topic, language: language))
         }
     }
 
@@ -211,7 +222,7 @@ struct NativeReader: View {
                 let selectedID = topicPassageID
                 let preserveViewport = selectedID.map(focalScroll.topicContains) ?? true
                 NativeTopicView(
-                    title: opened.entry.displayTitle,
+                    title: displayedTitle,
                     topics: topics,
                     textSize: passageTextSize,
                     map: topicMap,
@@ -347,7 +358,7 @@ struct NativeReader: View {
 
     private var title: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text(opened.entry.displayTitle)
+            Text(displayedTitle)
                 .font(.system(.largeTitle, design: .serif, weight: .semibold))
                 .accessibilityAddTraits(.isHeader)
             if let authors = document.meta.authors, !authors.isEmpty {
@@ -364,7 +375,7 @@ struct NativeReader: View {
         if let id = block.unitID, let unit = document.units[id] {
             unitRow(unit, block: block)
         } else {
-            TextFoldNativeBlockView(block: block, document: opened.richBlocks, asset: localAsset, onNavigate: jump)
+            TextFoldNativeBlockView(block: block, document: opened.richBlocks, onNavigate: jump)
         }
     }
 
@@ -396,7 +407,7 @@ struct NativeReader: View {
                 .font(.footnote)
                 .buttonStyle(.borderless)
                 if let selected = reading.sentence,
-                   let sentence = document.source(unit).sentences.first(where: { $0.id == String(selected) }) {
+                   let sentence = document.sentences(unit).first(where: { $0.id == selected }) {
                     Label(sentence.text, systemImage: "text.quote")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
@@ -490,19 +501,12 @@ struct NativeReader: View {
             return value
         }
         let prose = Group {
-            if let override = generatedText(unit, at: level) {
-                let marks = notes.compactMap { note -> (NSRange, TextFoldHighlight)? in
-                    guard let span = note.generatedHighlight(in: override, level: level, language: language, unitID: unit.id),
-                          let style = note.passageHighlight else { return nil }
-                    return (span, style)
-                }
-                Text(attributed(override, marks: marks))
-            } else if let block {
+            if let block {
                 let tokens = visible.map {
                     TextFoldNativeDocument.Token(text: $0.t, atomID: $0.a, tex: $0.x, font: $0.f, spaceAfter: $0.spaceAfter)
                 }
                 TextFoldNativeBlockView(block: block, document: opened.richBlocks, tokens: tokens,
-                                        highlights: highlights, textSize: passageTextSize, asset: localAsset, onNavigate: jump)
+                                        highlights: highlights, textSize: passageTextSize, onNavigate: jump)
             } else {
                 let words = visible.map { document.tokenText($0) + ($0.spaceAfter ? " " : "") }
                 let raw = words.joined()
@@ -551,12 +555,6 @@ struct NativeReader: View {
 
     private func plainText(_ unit: NativeDocument.Unit, level: ReadingLevel) -> String? {
         let marked = (annotationsByAnchor[unit.id] ?? []).filter { $0.passageHighlight != nil }
-        if let generated = generatedText(unit, at: level) {
-            guard !marked.contains(where: {
-                $0.generatedHighlight(in: generated, level: level, language: language, unitID: unit.id) != nil
-            }) else { return nil }
-            return generated
-        }
         guard (unit.marker ?? "").isEmpty, (unit.depth ?? 0) == 0 else { return nil }
         let tokens = document.tokens(unit, at: level, language: language)
         guard tokens.allSatisfy({ $0.a == nil && $0.x == nil && ($0.f ?? "").isEmpty }) else { return nil }
@@ -576,7 +574,6 @@ struct NativeReader: View {
     @ViewBuilder private var unitActions: some View {
         Button("Evidence", systemImage: "text.quote") { passageAction { showEvidence() } }
         Button("Add note", systemImage: "square.and.pencil") { passageAction { noteDraft = currentAnchor } }
-        Button("Ask", systemImage: "sparkle.magnifyingglass") { passageAction { showIntelligence() } }
     }
 
     private var controls: some View {
@@ -646,22 +643,16 @@ struct NativeReader: View {
                 Picker("Reading language", selection: Binding(get: { language }, set: { reading.language = $0 })) {
                     ForEach([document.sourceLanguage] + languages, id: \.self) { code in
                         let name = Locale.current.localizedString(forIdentifier: code) ?? code
-                        let count = code == document.sourceLanguage ? document.units.count :
-                            (translatedUnits[code] ?? []).union(reading.translations[code]?.keys.map { $0 } ?? []).count
+                        let count = code == document.sourceLanguage ? document.units.count : (translatedUnits[code] ?? []).count
                         Text(count < document.units.count ? "\(name) · \(count)/\(document.units.count) passages" : name).tag(code)
                     }
                 }
-            }
-            Button("Fold, translate, or ask about this passage", systemImage: "sparkles") { showIntelligence() }
-            Button("Fold or translate entire document", systemImage: "doc.text") {
-                showIntelligence(wholeDocument: true)
             }
             Menu("Export", systemImage: "square.and.arrow.up") {
                 Button("Document and annotations (JSON)") { export(.rich) }
                 Button("Notes JSON") { export(.notes) }
                 Button("Notes for Obsidian") { export(.obsidian) }
                 if opened.original != nil { Button("Original file") { export(.original) } }
-                if opened.entry.bundleID != nil { Button("Annotation edits for desktop") { export(.desktop) } }
             }
         } label: { Label("Reader actions", systemImage: "ellipsis.circle") }
     }
@@ -685,19 +676,16 @@ struct NativeReader: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 if let unit {
-                    let source = document.source(unit)
-                    let cited = Set(reading.folds[unit.id]?.citations.compactMap { Int($0.id.sentenceID) }
-                                    ?? document.evidence(unit))
+                    let sentences = document.sentences(unit)
+                    let cited = Set(document.evidence(unit))
                     Text("Source sentences").font(.headline).accessibilityAddTraits(.isHeader)
-                    if let model = reading.folds[unit.id]?.provenance, case .model(let name) = model {
-                        Text("Fold by \(name)").font(.caption).foregroundStyle(.secondary)
-                    } else if let model = unit.lad?.model, !model.isEmpty {
+                    if let model = unit.lad?.model, !model.isEmpty {
                         Text(model == "local" ? "Local fold" : "Fold by \(model)").font(.caption).foregroundStyle(.secondary)
                     }
-                    ForEach(source.sentences) { sentence in
-                        let index = Int(sentence.id)
+                    ForEach(sentences) { sentence in
+                        let index = sentence.id
                         VStack(alignment: .leading, spacing: 6) {
-                            if index.map(cited.contains) == true {
+                            if cited.contains(index) {
                                 Label("Evidence", systemImage: "text.quote").font(.caption.weight(.medium))
                                     .foregroundStyle(Color.accentColor)
                             }
@@ -709,7 +697,7 @@ struct NativeReader: View {
                                     .frame(maxWidth: .infinity, alignment: .leading)
                             }
                             .buttonStyle(.plain)
-                            if index != nil, index == reading.sentence {
+                            if index == reading.sentence {
                                 HStack {
                                     Button("Show in reader") { showSentence(unit.id, index) }
                                     Button("Add note") {
@@ -722,7 +710,7 @@ struct NativeReader: View {
                             }
                         }
                         .padding(10)
-                        .background(index != nil && reading.sentence == index
+                        .background(reading.sentence == index
                                     ? Color.accentColor.opacity(0.12) : Color(uiColor: .systemBackground),
                                     in: RoundedRectangle(cornerRadius: 10))
                     }
@@ -749,7 +737,8 @@ struct NativeReader: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
-            ContentUnavailableView("Original file unavailable", systemImage: "doc", description: Text("Import the original file or a desktop transfer folder to view it here."))
+            ContentUnavailableView("Original file unavailable", systemImage: "doc",
+                                   description: Text("Download or share the document with its PDF included to view it here."))
         }
     }
 
@@ -781,9 +770,7 @@ struct NativeReader: View {
             }
             .navigationTitle("Sections")
         case .search:
-            let matches = document.search(search, language: language) { unit, level, code in
-                generatedText(unit, at: level, in: code)
-            }
+            let matches = document.search(search, language: language)
             List(matches) { result in
                 Button {
                     sheet = nil
@@ -805,58 +792,17 @@ struct NativeReader: View {
             }
             .searchable(text: $search, prompt: "Find a word or phrase")
             .navigationTitle("Find")
-        case .intelligence:
-            if let engine {
-                VStack(spacing: 0) {
-                    if !shownAskHistory.isEmpty {
-                        ScrollView {
-                            VStack(alignment: .leading, spacing: 8) {
-                                ForEach(shownAskHistory.indices, id: \.self) { index in
-                                    Text(shownAskHistory[index].question).font(.headline)
-                                    Text(shownAskHistory[index].answer)
-                                }
-                            }
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding()
-                        }
-                        .frame(maxHeight: 168)
-                    }
-                    IntelligenceActionsView(
-                        engine: engine, documentID: document.meta.id, units: wholeDocument ? document.documentSources : sources, folds: reading.folds,
-                        history: askHistory, allowsQuestions: !wholeDocument,
-                        onFold: { result in
-                            if result.provenance != .firstSentence || document.units[result.unitID]?.lad?.model == nil {
-                                reading.folds[result.unitID] = result
-                            }
-                        },
-                        onTranslation: { result in
-                            reading.translations[result.language, default: [:]][result.unitID] = result
-                            reading.language = result.language
-                        },
-                        onAnswer: storeAnswer,
-                        onCitation: { source in
-                            sheet = nil
-                            showSentence(source.id.unitID, Int(source.id.sentenceID))
-                        }
-                    )
-                }
-                .navigationTitle(wholeDocument ? "Entire document" : "Reading tools")
-            }
         }
-    }
-
-    private var askHistory: [TextFoldIntelligence.AskTurn] {
-        (focusedAsk?.turns ?? []).map { .init(question: $0.question, answer: $0.answer) }
     }
 
     private var currentAnchor: NoteAnchor {
         guard let unit else { return .paper(language: language, level: reading.level.rawValue) }
         if let sentence = reading.sentence,
-           let source = document.source(unit).sentences.first(where: { $0.id == String(sentence) }) {
+           let source = document.sentences(unit).first(where: { $0.id == sentence }) {
             return document.anchor(unit, level: .full, sentence: sentence,
                                    language: document.sourceLanguage, displayed: source.text)
         }
-        let displayed = generatedText(unit, at: reading.level) ?? document.text(document.tokens(unit, at: reading.level, language: language))
+        let displayed = document.text(document.tokens(unit, at: reading.level, language: language))
         return document.anchor(unit, level: reading.level, sentence: reading.sentence, language: language, displayed: displayed)
     }
 
@@ -940,9 +886,9 @@ struct NativeReader: View {
                             equationIDs: Set<String>, sectionIDs: Set<String>) -> AnnotationDestination? {
         if anchor.on == "paper" { return AnnotationDestination(row: paperAnchor, unit: nil) }
         if let id = anchor.unit, let unit = document.units[id] {
-            let sentenceIDs = Set(document.source(unit).sentences.map(\.id))
+            let sentenceIDs = Set(document.sentences(unit).map(\.id))
             let sentence = anchor.lost == nil
-                ? anchor.sentences?.first { sentenceIDs.contains(String($0)) } : nil
+                ? anchor.sentences?.first { sentenceIDs.contains($0) } : nil
             let equation = anchor.lost == nil ? anchor.equation : nil
             let row = equation.flatMap { equationIDs.contains($0) ? $0 : nil } ?? id
             return AnnotationDestination(row: row, unit: id, sentence: sentence)
@@ -970,7 +916,7 @@ struct NativeReader: View {
         } else if note.kind != .ask {
             error = "This annotation’s passage is unavailable."
         }
-        if note.kind == .ask { showIntelligence(thread: note) }
+        if note.kind == .ask { viewingAsk = note }
     }
 
     private var equationIDs: Set<String> {
@@ -1067,58 +1013,6 @@ struct NativeReader: View {
         }
     }
 
-    private func showIntelligence(thread: Annotation? = nil, wholeDocument: Bool = false) {
-        do {
-            let provider = try settings.makeProvider(keychain: keychain)
-            self.wholeDocument = wholeDocument
-            focusedAsk = thread
-            shownAskHistory = thread?.turns ?? []
-            engine = IntelligenceEngine(resultsDirectory: opened.directory.appendingPathComponent("intelligence"), provider: provider)
-            sheet = .intelligence
-        } catch { self.error = error.localizedDescription }
-    }
-
-    private func storeAnswer(_ answer: AskAnswer) {
-        let turn = TextFoldAnnotations.AskTurn(fields: [
-            "q": .string(answer.turn.question), "a": .string(answer.turn.answer), "model": .string(answer.model),
-            "lang": .string(language), "at": .string(ISO8601DateFormatter().string(from: .now)),
-            "cites": .array(answer.citations.map { .string($0.id.unitID) })
-        ])
-        var note = focusedAsk ?? Annotation(kind: .ask, anchor: currentAnchor)
-        note.turns += [turn]
-        focusedAsk = note
-        let saved = note
-        Task {
-            do {
-                _ = try await opened.notes.put(saved)
-                refreshNotes += 1
-            } catch { self.error = error.localizedDescription }
-        }
-    }
-
-    private func generatedText(_ unit: NativeDocument.Unit, at level: ReadingLevel, in requestedLanguage: String? = nil) -> String? {
-        let language = requestedLanguage ?? self.language
-        if let translated = reading.translations[language]?[unit.id] {
-            switch level {
-            case .full: return translated.sentences.map(\.text).joined(separator: " ")
-            case .brief:
-                let cited = Set((reading.folds[unit.id]?.citations.compactMap { Int($0.id.sentenceID) }) ?? document.evidence(unit))
-                return translated.sentences.filter { Int($0.id).map(cited.contains) == true }.map(\.text).joined(separator: " ")
-            case .key: return translated.fold?.key ?? translated.sentences.first?.text
-            case .takeaway: return translated.fold?.takeaway ?? translated.sentences.first?.text
-            case .topic: return translated.fold?.topic ?? translated.sentences.first?.text
-            }
-        }
-        guard language == document.sourceLanguage, let fold = reading.folds[unit.id] else { return nil }
-        switch level {
-        case .full: return nil
-        case .brief: return fold.brief
-        case .key: return fold.key
-        case .takeaway: return fold.takeaway
-        case .topic: return fold.topic
-        }
-    }
-
     private func save(_ value: NativeReadingState) {
         let previous = saveTask
         saveTask = Task {
@@ -1141,6 +1035,11 @@ struct NativeReader: View {
 
     private func followLink() async {
         guard let incomingLink else { return }
+        if let requestedLevel = incomingLink.level { reading.level = requestedLevel }
+        if let requestedLang = incomingLink.language,
+           requestedLang == document.sourceLanguage || translatedUnits[requestedLang] != nil {
+            reading.language = requestedLang
+        }
         do {
             if let id = incomingLink.note {
                 let notes = try await opened.notes.load()
@@ -1148,38 +1047,10 @@ struct NativeReader: View {
                 openNote(note)
             } else if let id = incomingLink.unit {
                 jump(id)
+            } else if let id = incomingLink.section {
+                jump(id)
             }
         } catch { self.error = error.localizedDescription }
-    }
-
-    private func localAsset(_ reference: String) -> Data? {
-        guard let bundleID = opened.entry.bundleID, !reference.hasPrefix("data:") else { return nil }
-        let desktopName = reference.components(separatedBy: "/").last?
-            .replacingOccurrences(of: #"[^\p{L}\p{N}_.-]"#, with: "_", options: .regularExpression) ?? ""
-        var candidates: [String] = []
-        if !desktopName.isEmpty, desktopName != ".", desktopName != ".." {
-            candidates = ["img/" + desktopName, "img/" + desktopName + ".webp"]
-        }
-        if let decoded = reference.removingPercentEncoding {
-            let name = decoded.replacingOccurrences(of: #"^(?:\./|/)+"#, with: "", options: .regularExpression)
-            if !name.isEmpty, !name.contains(":"), !name.contains("\\"), !name.contains("?"), !name.contains("#"),
-               !name.split(separator: "/").contains(where: { $0 == ".." || $0 == "." }) {
-                candidates += [name, "figures/" + name, "assets/" + name]
-            }
-        }
-        let folder = opened.directory.deletingLastPathComponent().appending(path: ".bundles", directoryHint: .isDirectory)
-            .appending(path: bundleID, directoryHint: .isDirectory)
-            .appending(path: "documents", directoryHint: .isDirectory)
-            .appending(path: opened.entry.documentID, directoryHint: .isDirectory)
-            .appending(path: "files", directoryHint: .isDirectory)
-        for path in candidates {
-            let candidate = folder.appending(path: path).resolvingSymlinksInPath()
-            if candidate.pathComponents.starts(with: folder.resolvingSymlinksInPath().pathComponents),
-               let bytes = try? Data(contentsOf: candidate, options: .mappedIfSafe) {
-                return bytes
-            }
-        }
-        return nil
     }
 
     private func export(_ format: Export) {
@@ -1194,17 +1065,12 @@ struct NativeReader: View {
                 case .obsidian:
                     let notes = try await opened.notes.load()
                     let out = ObsidianExport.notes(notes, sectionTitles: document.sectionTitles)
-                    let markdown = out.markdown.replacingOccurrences(of: "(textfold://open?", with: "(textfold-native://open?")
-                    exported = NativeExportFile(data: Data(markdown.utf8),
+                    exported = NativeExportFile(data: Data(out.markdown.utf8),
                                                 type: UTType(filenameExtension: "md") ?? .plainText, name: out.filename)
                 case .original:
                     guard let url = opened.original else { throw NativeError.missingDocument }
                     exported = NativeExportFile(data: try Data(contentsOf: url),
                                                 type: UTType(filenameExtension: url.pathExtension) ?? .data, name: url.lastPathComponent)
-                case .desktop:
-                    let notes = try await opened.notes.load()
-                    let data = try await library.editsExport(opened, notes: notes)
-                    exported = NativeExportFile(data: data, type: .json, name: id + ".mobile-edits.json")
                 }
                 exporting = true
             } catch { self.error = error.localizedDescription }
