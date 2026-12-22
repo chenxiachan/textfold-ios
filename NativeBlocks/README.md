@@ -1,8 +1,8 @@
 # TextFoldNativeBlocks
 
-Add `ios/NativeBlocks` as a local Swift package and link its `TextFoldNativeBlocks` library. It supports iOS 17 and macOS 13.
+Add `NativeBlocks` as a local Swift package and link its `TextFoldNativeBlocks` library. It supports iOS 17 and macOS 13.
 
-Pass assembled reader JSON, such as the desktop emitter's `example-rich.json` or `TextFoldImporter.importFile(url).assembledJSON`. The public `textfold/doc` projection does not include the rich block data.
+Pass assembled reader JSON, such as `#paper-data` from a downloaded TextFold HTML export or `example-rich.json`. The public `textfold/doc` projection does not include the rich block data.
 
 ```swift
 import TextFoldNativeBlocks
@@ -26,8 +26,8 @@ flowchart LR
 
 Tables retain cell text, links, merged cells, and captions in a horizontally scrollable grid. Math uses Core Text and Core Graphics for fractions, subscript and superscript placement, and roots. The renderer reads a subset of MathML and TeX. Formulas outside that subset appear as source. The flowchart renderer supports Mermaid `graph` and `flowchart` directions, basic node shapes, and labeled arrows. Other Mermaid diagrams and SVG drawings provide a source disclosure. Code and fallback source stay selectable when the host enables text selection.
 
-The views use system Unicode text shaping and Dynamic Type. Headings and table headers expose accessibility traits, images use their alt text, and formulas and flowcharts provide descriptions. The package uses system frameworks and libxml2. `TextFoldImport` is used by the tests.
+The views use system Unicode text shaping and Dynamic Type. Headings and table headers expose accessibility traits, images use their alt text, and formulas and flowcharts provide descriptions. The package uses system frameworks and libxml2.
 
 ### Verify
 
-Run `swift test --package-path ios/NativeBlocks` from the repository root. The tests use the synthetic desktop export `example-rich.json` and import the checked-in Markdown and HTML fixtures through `TextFoldImporter`. They also render the desktop fixture into offscreen SwiftUI images at phone and tablet widths.
+Run `swift test --package-path NativeBlocks` from the repository root. The tests use the checked-in assembled JSON fixtures (`example-rich.json`, `native-rich.json`, and `capture-ar.json`) and render the desktop fixture into offscreen SwiftUI images at phone and tablet widths.

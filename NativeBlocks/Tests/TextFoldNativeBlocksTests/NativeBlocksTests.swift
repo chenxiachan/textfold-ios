@@ -1,7 +1,6 @@
 import CoreGraphics
 import Foundation
 import SwiftUI
-import TextFoldImport
 import XCTest
 @testable import TextFoldNativeBlocks
 
@@ -67,9 +66,8 @@ final class NativeBlocksTests: XCTestCase {
         XCTAssertEqual(chart.edges.map(\.target), ["B", "C"])
     }
 
-    func testSwiftMarkdownImportKeepsMathLinksCodeAndDiagramSource() throws {
-        let imported = try TextFoldImporter.importFile(fixture("native-rich", "md"), language: "ja")
-        let document = try TextFoldNativeDocument(data: imported.assembledJSON)
+    func testRichMarkdownFixtureKeepsMathLinksCodeAndDiagramSource() throws {
+        let document = try TextFoldNativeDocument(data: Data(contentsOf: fixture("native-rich", "json")))
         let rendered = contents(document)
         let runs = document.blocks.compactMap(\.unitID).flatMap { id in
             document.inline(tokens: document.units[id]?.toks ?? [], unit: id)
@@ -124,11 +122,8 @@ final class NativeBlocksTests: XCTestCase {
         })
     }
 
-    func testImportedHTMLPreservesSpansCaptionAnchorsAndRasterBytes() throws {
-        let bytes = try Data(contentsOf: fixture("capture", "html"))
-        let sourceURL = try XCTUnwrap(URL(string: "https://example.org/river/page.html"))
-        let imported = try TextFoldImporter.importData(bytes, fileName: "capture.html", sourceURL: sourceURL, language: "ar")
-        let document = try TextFoldNativeDocument(data: imported.assembledJSON)
+    func testRichHTMLFixturePreservesSpansCaptionAnchorsAndRasterBytes() throws {
+        let document = try TextFoldNativeDocument(data: Data(contentsOf: fixture("capture-ar", "json")))
         let rendered = contents(document)
         XCTAssertEqual(document.title, "معايرة النهر")
         XCTAssertEqual(document.language, "ar")
@@ -174,6 +169,7 @@ final class NativeBlocksTests: XCTestCase {
         XCTAssertEqual(inline.map(\.text).joined(), "Open report")
         XCTAssertTrue(inline.allSatisfy { $0.url == nil })
         XCTAssertNil(document.link("file:///etc/hosts"))
+        XCTAssertNil(document.link("mailto:reader@example.org"))
         XCTAssertNil(RasterPicture.embedded("data:image/svg+xml;base64,PHN2Zz4="))
 
         let unknown = #"\begin{aligned}x &= y\end{aligned}"#
@@ -181,6 +177,31 @@ final class NativeBlocksTests: XCTestCase {
         XCTAssertNil(formula.expression)
         XCTAssertEqual(formula.source, unknown)
         XCTAssertNil(Flowchart("flowchart TB\nsubgraph S\nA --> B\nend"))
+    }
+
+    func testHTMLSanitizerMatchesLaTeXMLSafeRulesAndPreservesCleanMarkup() {
+        let cleanSVG = #"<svg viewBox="0 0 10 10"><foreignObject width="10" height="10"><img src="data:image/png;base64,iVBORw0KGgo="></foreignObject><rect style="fill: url(#grad); width: 10px"></rect></svg>"#
+        XCTAssertEqual(TextFoldHTMLSanitizer.sanitize(cleanSVG), cleanSVG)
+
+        let cleanMath = #"<math xmlns="http://www.w3.org/1998/Math/MathML"><mrow><mi>v</mi></mrow></math>"#
+        XCTAssertEqual(TextFoldHTMLSanitizer.sanitize(cleanMath), cleanMath)
+
+        let plain = "x < y and y > z"
+        XCTAssertEqual(TextFoldHTMLSanitizer.sanitize(plain), plain)
+
+        let dangerous = #"<p onclick="alert(1)" style="color: red; background: u\72l(https://evil.example/a); width: ex/*c*/pression(1)">Hi</p><script>evil()</script><iframe src="https://evil.example"></iframe><a href="java&#x09;script:alert(1)">Link</a><a href="data:text/html,<script>1</script>">BadData</a><a href="data:text/plain;base64,SGk=">GoodData</a><svg><animate attributeName="xlink:href" to="javascript:alert(1)"/></svg>"#
+        let cleaned = TextFoldHTMLSanitizer.sanitize(dangerous)
+        XCTAssertFalse(cleaned.contains("<script"))
+        XCTAssertFalse(cleaned.contains("<iframe"))
+        XCTAssertFalse(cleaned.contains("onclick"))
+        XCTAssertFalse(cleaned.contains("javascript:"))
+        XCTAssertFalse(cleaned.contains("evil.example"))
+        XCTAssertFalse(cleaned.contains("expression("))
+        XCTAssertFalse(cleaned.contains("data:text/html"))
+        XCTAssertFalse(cleaned.contains("<animate"))
+        XCTAssertTrue(cleaned.contains("color: red"))
+        XCTAssertTrue(cleaned.contains("data:text/plain;base64,SGk="))
+        XCTAssertTrue(cleaned.contains("Hi"))
     }
 
     func testMathMLFractionWithScriptsUsesNativeGeometry() throws {
